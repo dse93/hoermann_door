@@ -54,17 +54,9 @@ void UAPBridgeSwitchLight::on_event_triggered() {
 }
 void UAPBridgeSwitchLight::write_state(bool state) {
   ESP_LOGD(TAG, "UAPBridgeSwitchLight::write_state() - write State triggered");
-  if (this->parent_->get_light_enabled() != state){
-    if (this->parent_->command_pending()) {
-      // toggle would be dropped --> keep showing the real light state instead of the requested one
-      ESP_LOGW(TAG, "UAPBridgeSwitchLight::write_state() - previous command still pending, light not toggled");
-      this->publish_state(this->parent_->get_light_enabled());
-      return;
-    }
-    this->parent_->action_toggle_light();
-  }
-  // optimistic: the real state is published again via on_event_triggered() once the door reports it
-  this->publish_state(state);
+  this->parent_->set_light(state);
+  // Publish only confirmed motor status via the callback.
+
 }
 void UAPBridgeSwitchLight::dump_config() {
     LOG_SWITCH("", "UAPBridge Light Switch", this);
