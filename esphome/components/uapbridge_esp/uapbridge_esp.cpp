@@ -1,4 +1,5 @@
 #include "uapbridge_esp.h"
+#include "esphome/core/hal.h"
 
 namespace esphome {
 namespace uapbridge_esp {
@@ -7,6 +8,7 @@ static const char *const TAG = "uapbridge_esp";
 void UAPBridge_esp::dump_config() {
   UAPBridge::dump_config();
   ESP_LOGCONFIG(TAG, "  Bus Timeout: %u ms", (unsigned) this->bus_timeout_ms);
+  ESP_LOGCONFIG(TAG, "  Diagnostic V3: motion and light commands BLOCKED; scan delay %u ms", (unsigned) this->scan_reply_delay_ms_);
 }
 
 void UAPBridge_esp::loop() {
@@ -47,10 +49,23 @@ void UAPBridge_esp::loop_fast() {
     return;
   }
   this->last_call = millis();
-  if(this->send_time!=0 && (millis() >= this->send_time)) {
+  if(this->send_time!=0 && (static_cast<int32_t>(millis() - this->send_time) >= 0)) {
     ESP_LOGVV(TAG, "loop: transmitting");
+    const bool is_scan = this->tx_length == 5;
+    const uint32_t start_us = micros();
     this->transmit();
+    const uint32_t end_us = micros();
     this->send_time = 0;
+    // Log only AFTER transmit; timestamps are software markers, not RS485 edges.
+    if (is_scan) {
+      ESP_LOGI("hcp_v3", "SCAN delay_cfg=%u ms parse_to_tx_call=%lu us tx_call_to_return=%lu us",
+               (unsigned) this->scan_reply_delay_ms_,
+               (unsigned long) (start_us - this->scan_parsed_us_),
+               (unsigned long) (end_us - start_us));
+    } else if (this->tx_length == 6 && !this->status_poll_logged_) {
+      this->status_poll_logged_ = true;
+      ESP_LOGI("hcp_v3", "First CRC-valid STATUS POLL answered with neutral action 0x1000");
+    }
   }
 }
 /**
@@ -161,7 +176,10 @@ void UAPBridge_esp::receive() {
         this->tx_data[3] = UAP1_ADDR;
         this->tx_data[4] = calc_crc8(this->tx_data, 4);
         this->tx_length = 5;
-        this->send_time = millis();
+        // Only identification replies are delayed in V3; unchanged status scheduling.
+        this->scan_parsed_us_ = micros();
+        this->send_time = millis() + this->scan_reply_delay_ms_;
+        if (this->send_time == 0) this->send_time = 1;
       }
     }
     // Broadcast status
@@ -191,8 +209,9 @@ void UAPBridge_esp::receive() {
         this->tx_data[0] = UAP1_ADDR_MASTER;
         this->tx_data[1] = 0x03 | counter;
         this->tx_data[2] = CMD_SLAVE_STATUS_RESPONSE;
-        this->tx_data[3] = (uint8_t)(this->next_action & 0xFF);
-        this->tx_data[4] = (uint8_t)((this->next_action >> 8) & 0xFF);
+        // Diagnostic build: neutral wire action regardless of any queued request.
+        this->tx_data[3] = (uint8_t)(hoermann_action_none & 0xFF);
+        this->tx_data[4] = (uint8_t)((hoermann_action_none >> 8) & 0xFF);
         this->next_action = hoermann_action_none;
         this->tx_data[5] = calc_crc8(this->tx_data, 5);
         this->tx_length = 6;
@@ -241,13 +260,10 @@ void UAPBridge_esp::transmit() {
  * Helper to set next Command and *not* skip Current Command before end was sent
  */
 void UAPBridge_esp::set_command(bool cond, const hoermann_action_t command) {
+  // Diagnostic build: reject ALL commanded actions, including light and auto-correction.
+  this->next_action = hoermann_action_none;
   if (cond) {
-    if (this->next_action != hoermann_action_none) {
-      ESP_LOGW(TAG, "Command 0x%04X dropped: previous command 0x%04X not yet fetched by the door", (unsigned) command, (unsigned) this->next_action);
-    } else {
-      this->next_action = command;
-      this->ignore_next_event = true;
-    }
+    ESP_LOGW("hcp_v3", "Diagnostic V3 blocked command 0x%04X", (unsigned) command);
   }
 }
 

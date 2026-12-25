@@ -41,6 +41,7 @@ class UAPBridge_esp : public esphome::uapbridge::UAPBridge {
     void loop() override;
     void dump_config() override;
     void set_bus_timeout(uint32_t timeout_ms) { this->bus_timeout_ms = timeout_ms; }
+    void set_scan_reply_delay_ms(uint32_t delay_ms) { this->scan_reply_delay_ms_ = delay_ms; }
 
     void action_open() override;
     void action_close() override;
@@ -86,6 +87,9 @@ class UAPBridge_esp : public esphome::uapbridge::UAPBridge {
     uint8_t    tx_length        = 0;
     uint8_t    byte_cnt         = 0;
     uint32_t   send_time        = 0;
+    uint32_t   scan_reply_delay_ms_ = 3;
+    uint32_t   scan_parsed_us_ = 0;
+    bool       status_poll_logged_ = false;
     const uint8_t crc_table[256] = {
       0x00, 0x07, 0x0E, 0x09, 0x1C, 0x1B, 0x12, 0x15, 0x38, 0x3F, 0x36, 0x31, 0x24, 0x23, 0x2A, 0x2D,
       0x70, 0x77, 0x7E, 0x79, 0x6C, 0x6B, 0x62, 0x65, 0x48, 0x4F, 0x46, 0x41, 0x54, 0x53, 0x5A, 0x5D,

@@ -7,6 +7,7 @@ from esphome.const import CONF_ID
 AUTO_LOAD = ["uapbridge"]
 MULTI_CONF = True
 CONF_BUS_TIMEOUT = "bus_timeout"
+CONF_SCAN_REPLY_DELAY_MS = "scan_reply_delay_ms"
 
 # Create UAPBridge_esp namespace
 uapbridge_esp_ns = cg.esphome_ns.namespace("uapbridge_esp")
@@ -19,6 +20,7 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(): cv.declare_id(UAPBridge_esp),
             # no valid broadcast for this long --> door state is reported as unknown
             cv.Optional(CONF_BUS_TIMEOUT, default="60s"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_SCAN_REPLY_DELAY_MS, default=3): cv.int_range(min=0, max=20),
         }
     ).add_extra(cv.only_on_esp32)
 )
@@ -35,3 +37,4 @@ async def to_code(config):
     await to_code_base(var, config)
     await uart.register_uart_device(var, config)
     cg.add(var.set_bus_timeout(config[CONF_BUS_TIMEOUT]))
+    cg.add(var.set_scan_reply_delay_ms(config[CONF_SCAN_REPLY_DELAY_MS]))
