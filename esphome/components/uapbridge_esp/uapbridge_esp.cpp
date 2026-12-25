@@ -9,7 +9,7 @@ static const char *const TAG = "uapbridge_esp";
 void UAPBridge_esp::dump_config() {
   UAPBridge::dump_config();
   ESP_LOGCONFIG(TAG, "  Bus Timeout: %u ms", (unsigned) this->bus_timeout_ms);
-  ESP_LOGCONFIG(TAG, "  Diagnostic V5: explicit open/close/stop only; scan delay %u ms", (unsigned) this->scan_reply_delay_ms_);
+  ESP_LOGCONFIG(TAG, "  V6: explicit commands only; scan delay %u ms", (unsigned) this->scan_reply_delay_ms_);
 }
 
 void UAPBridge_esp::loop() {
@@ -36,6 +36,7 @@ void UAPBridge_esp::check_bus_timeout() {
   if (this->valid_broadcast && is_timed_out) {
     ESP_LOGW(TAG, "No valid broadcast received for %u ms - door state unknown", (unsigned) this->bus_timeout_ms);
     this->valid_broadcast = false;
+    this->next_action = hoermann_action_none;
     this->state = hoermann_state_unkown;
     this->state_string = "unknown";
     this->data_has_changed = true;
@@ -45,7 +46,7 @@ void UAPBridge_esp::check_bus_timeout() {
 void UAPBridge_esp::loop_fast() {
   if (this->next_action != hoermann_action_none && millis() - this->command_queued_ms_ > 500) {
     this->next_action = hoermann_action_none;
-    ESP_LOGW("hcp_v5", "Command expired");
+    ESP_LOGW(TAG, "Command expired");
   }
   this->receive();
 
@@ -58,22 +59,32 @@ void UAPBridge_esp::loop_fast() {
     ESP_LOGVV(TAG, "loop: transmitting");
     const bool is_scan = this->tx_length == 5;
     const uint32_t start_us = micros();
+    if (!is_scan && this->tx_length == 6 && (this->tx_data[3] != 0 || this->tx_data[4] != 0x10)) {
+      if (!this->valid_broadcast || millis() - this->last_broadcast_time > 500 ||
+          millis() - this->command_queued_ms_ > 500 ||
+          ((this->broadcast_status & hoermann_state_error) &&
+           !(this->tx_data[3] == 0xFF && this->tx_data[4] == 0x10))) {
+        this->tx_data[3] = 0;
+        this->tx_data[4] = 0x10;
+        this->tx_data[5] = calc_crc8(this->tx_data, 5);
+      }
+    }
     this->transmit();
     const uint32_t end_us = micros();
     this->send_time = 0;
     if (this->is_failed()) return;
     if (!is_scan && this->tx_length == 6 && (this->tx_data[3] != 0 || this->tx_data[4] != 0x10)) {
-      ESP_LOGI("hcp_v5", "Command TX completed: 0x%02X%02X (not motor ACK)", this->tx_data[4], this->tx_data[3]);
+      ESP_LOGI(TAG, "Command TX completed: 0x%02X%02X (not motor ACK)", this->tx_data[4], this->tx_data[3]);
     }
     // Log only AFTER transmit; timestamps are software markers, not RS485 edges.
     if (is_scan) {
-      ESP_LOGI("hcp_v3", "SCAN delay_cfg=%u ms parse_to_tx_call=%lu us tx_call_to_return=%lu us",
+      ESP_LOGD(TAG, "SCAN delay_cfg=%u ms parse_to_tx_call=%lu us tx_call_to_return=%lu us",
                (unsigned) this->scan_reply_delay_ms_,
                (unsigned long) (start_us - this->scan_parsed_us_),
                (unsigned long) (end_us - start_us));
     } else if (this->tx_length == 6 && !this->status_poll_logged_) {
       this->status_poll_logged_ = true;
-      ESP_LOGI("hcp_v3", "First CRC-valid STATUS POLL answered");
+      ESP_LOGI(TAG, "First CRC-valid STATUS POLL answered");
     }
   }
 }
@@ -202,6 +213,7 @@ void UAPBridge_esp::receive() {
         this->broadcast_status |= (uint16_t)this->rx_data[3] << 8;
         this->last_broadcast_time = millis();
         if (!this->valid_broadcast) {
+          ESP_LOGI(TAG, "HCP status received");
           this->valid_broadcast = true;
           this->data_has_changed = true;
         }
@@ -255,7 +267,7 @@ void UAPBridge_esp::transmit() {
   };
   const auto abort_tx = [this, &release_rts, &restore_19200](const char *stage, int code) {
     release_rts();
-    ESP_LOGE("hcp_v4", "TX aborted at %s (code=%d); restoring UART and stopping bridge", stage, code);
+    ESP_LOGE(TAG, "TX aborted at %s (code=%d); restoring UART and stopping bridge", stage, code);
     // Fallback only on failure; never send a payload with invalid framing.
     restore_19200();
     this->parent_->load_settings(false);
@@ -302,7 +314,7 @@ void UAPBridge_esp::transmit() {
 
   // Software timings only; no log during the actual UART sequence.
   if (this->tx_length == 5) {
-    ESP_LOGI("hcp_v4", "LIVE_TX setup_break=%lu us break_write_flush=%lu us setup_data=%lu us data_write_flush=%lu us",
+    ESP_LOGD(TAG, "LIVE_TX setup_break=%lu us break_write_flush=%lu us setup_data=%lu us data_write_flush=%lu us",
              (unsigned long) (t1 - t0), (unsigned long) (t2 - t1),
              (unsigned long) (t3 - t2), (unsigned long) (t4 - t3));
   }
@@ -313,20 +325,21 @@ void UAPBridge_esp::transmit() {
  */
 void UAPBridge_esp::set_command(bool cond, const hoermann_action_t command) {
   if (!cond) return;
-  if (command != hoermann_action_open && command != hoermann_action_close && command != hoermann_action_stop) return;
+  if (command != hoermann_action_open && command != hoermann_action_close && command != hoermann_action_stop && command != hoermann_action_impulse &&
+      command != hoermann_action_toggle_light && command != hoermann_action_venting) return;
   if (this->auto_correction || this->is_failed() || !this->valid_broadcast ||
       millis() - this->last_broadcast_time > 500 || this->state == hoermann_state_unkown ||
       (command != hoermann_action_stop && (this->broadcast_status & hoermann_state_error))) {
-    ESP_LOGW("hcp_v5", "Command rejected: bridge not ready or error");
+    ESP_LOGW(TAG, "Command rejected: bridge not ready or error");
     return;
   }
   if (this->next_action != hoermann_action_none && millis() - this->command_queued_ms_ <= 500 && command != hoermann_action_stop) {
-    ESP_LOGW("hcp_v5", "Command rejected: pending request");
+    ESP_LOGW(TAG, "Command rejected: pending request");
     return;
   }
   this->next_action = command;
   this->command_queued_ms_ = millis();
-  ESP_LOGI("hcp_v5", "Command queued: 0x%04X", (unsigned) command);
+  ESP_LOGI(TAG, "Command queued: 0x%04X", (unsigned) command);
 }
 
 void UAPBridge_esp::action_open() {
@@ -346,7 +359,7 @@ void UAPBridge_esp::action_stop() {
 
 void UAPBridge_esp::action_venting() {
   ESP_LOGD(TAG, "Action: venting called");
-  this->set_command(this->state != hoermann_state_venting, hoermann_action_venting);
+  this->set_command(this->state == hoermann_state_closed || this->state == hoermann_state_open || this->state == hoermann_state_stopped, hoermann_action_venting);
 }
 
 void UAPBridge_esp::action_toggle_light() {
@@ -370,14 +383,14 @@ std::string UAPBridge_esp::get_state_string() {
 void UAPBridge_esp::set_venting(bool state) {
   if (state) {
     this->action_venting();
-  } else {
+  } else if (this->state == hoermann_state_venting) {
     this->action_close();
   }
   ESP_LOGD(TAG, "Venting state set to %s", state ? "ON" : "OFF");
 }
 
 void UAPBridge_esp::set_light(bool state) {
-  this->set_command((this->light_enabled != state), hoermann_action_toggle_light);
+  this->set_command((((this->broadcast_status & hoermann_state_light_relay) != 0) != state), hoermann_action_toggle_light);
   ESP_LOGD(TAG, "Light state set to %s", state ? "ON" : "OFF");
 }
 
