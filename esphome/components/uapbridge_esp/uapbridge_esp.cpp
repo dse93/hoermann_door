@@ -1,5 +1,6 @@
 #include "uapbridge_esp.h"
 #include "esphome/core/hal.h"
+#include "esphome/components/uart/uart_component_esp_idf.h"
 
 namespace esphome {
 namespace uapbridge_esp {
@@ -56,6 +57,7 @@ void UAPBridge_esp::loop_fast() {
     this->transmit();
     const uint32_t end_us = micros();
     this->send_time = 0;
+    if (this->is_failed()) return;
     // Log only AFTER transmit; timestamps are software markers, not RS485 edges.
     if (is_scan) {
       ESP_LOGI("hcp_v3", "SCAN delay_cfg=%u ms parse_to_tx_call=%lu us tx_call_to_return=%lu us",
@@ -228,34 +230,72 @@ void UAPBridge_esp::receive() {
 }
 
 void UAPBridge_esp::transmit() {
-  ESP_LOGVV(TAG, "Transmit: %s", print_data(this->tx_data, 0, this->tx_length));
-  if (this->rts_pin_ != nullptr) {
-    this->rts_pin_->digital_write(true);// LOW(false) = listen, HIGH(true) = transmit
-  }
-  // Generate Sync break
+  // V4: ESPHome >= 2026.10, ESP32 ESP-IDF hardware UART only.
+  auto *idf_uart = static_cast<uart::IDFUARTComponent *>(this->parent_);
+  const auto release_rts = [this]() {
+    if (this->rts_pin_ != nullptr) this->rts_pin_->digital_write(false);
+  };
+  const auto restore_19200 = [this]() {
+    this->parent_->set_baud_rate(19200);
+    this->parent_->set_data_bits(8);
+    this->parent_->set_parity(uart::UARTParityOptions::UART_CONFIG_PARITY_NONE);
+    this->parent_->set_stop_bits(1);
+  };
+  const auto abort_tx = [this, &release_rts, &restore_19200](const char *stage, int code) {
+    release_rts();
+    ESP_LOGE("hcp_v4", "TX aborted at %s (code=%d); restoring UART and stopping bridge", stage, code);
+    // Fallback only on failure; never send a payload with invalid framing.
+    restore_19200();
+    this->parent_->load_settings(false);
+    this->mark_failed();
+  };
+  const auto flush_ok = uart::UARTFlushResult::UART_FLUSH_RESULT_SUCCESS;
+
+  if (this->rts_pin_ != nullptr) this->rts_pin_->digital_write(true);
+  const uint32_t t0 = micros();
+  // Same emulated sync break as V3: 0x00 at 9600 7N1.
   this->parent_->set_baud_rate(9600);
   this->parent_->set_data_bits(7);
-  this->parent_->set_parity(esphome::uart::UARTParityOptions::UART_CONFIG_PARITY_NONE);
+  this->parent_->set_parity(uart::UARTParityOptions::UART_CONFIG_PARITY_NONE);
   this->parent_->set_stop_bits(1);
-  this->parent_->load_settings(false);
-  this->write_byte(0x00);
-  this->flush();
-
-  // Transmit
-  this->parent_->set_baud_rate(19200);
-  this->parent_->set_data_bits(8);
-  this->parent_->set_parity(esphome::uart::UARTParityOptions::UART_CONFIG_PARITY_NONE);
-  this->parent_->set_stop_bits(1);
-  this->parent_->load_settings(false);
-  this->write_array(this->tx_data, this->tx_length);
-  this->flush();
-
-  if (this->rts_pin_ != nullptr) {
-    this->rts_pin_->digital_write(false);// LOW(false) = listen, HIGH(true) = transmit
+  const auto break_config = idf_uart->apply_settings_live();
+  if (break_config != ESP_OK) {
+    abort_tx("configure break", (int) break_config);
+    return;
   }
+  const uint32_t t1 = micros();
+  this->write_byte(0x00);
+  const auto break_flush = this->flush();
+  if (break_flush != flush_ok) {
+    abort_tx("flush break", (int) break_flush);
+    return;
+  }
+  const uint32_t t2 = micros();
 
-  ESP_LOGVV(TAG, "TX duration: %dms", millis() - this->send_time);
+  restore_19200();
+  const auto data_config = idf_uart->apply_settings_live();
+  if (data_config != ESP_OK) {
+    abort_tx("configure data", (int) data_config);
+    return;
+  }
+  const uint32_t t3 = micros();
+  this->write_array(this->tx_data, this->tx_length);
+  const auto data_flush = this->flush();
+  if (data_flush != flush_ok) {
+    abort_tx("flush data", (int) data_flush);
+    return;
+  }
+  const uint32_t t4 = micros();
+  release_rts();
+
+  // Software timings only; no log during the actual UART sequence.
+  if (this->tx_length == 5) {
+    ESP_LOGI("hcp_v4", "LIVE_TX setup_break=%lu us break_write_flush=%lu us setup_data=%lu us data_write_flush=%lu us",
+             (unsigned long) (t1 - t0), (unsigned long) (t2 - t1),
+             (unsigned long) (t3 - t2), (unsigned long) (t4 - t3));
+  }
 }
+
 /**
  * Helper to set next Command and *not* skip Current Command before end was sent
  */
