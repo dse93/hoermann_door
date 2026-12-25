@@ -13,9 +13,8 @@ void UAPBridgeCover::dump_config() { LOG_COVER("", "UAPBridge Cover", this); }
 cover::CoverTraits UAPBridgeCover::get_traits() {
   auto traits = cover::CoverTraits();
   traits.set_is_assumed_state(false);
-  // position is kept so Home Assistant receives the 10% "partially open" value for stopped/venting
-  // (otherwise its Open button is greyed out in those states); requested positions are rounded in control()
-  traits.set_supports_position(true);
+  // Binary cover: HCP does not report a measured intermediate position.
+  traits.set_supports_position(false);
   traits.set_supports_stop(true);
   traits.set_supports_tilt(false);
   traits.set_supports_toggle(true);
@@ -25,12 +24,11 @@ cover::CoverTraits UAPBridgeCover::get_traits() {
 void UAPBridgeCover::control(const cover::CoverCall& call) {
   if (call.get_position().has_value()) {
     float position = *call.get_position();
-    // the door can only be fully opened or closed --> round intermediate positions
     if (position != cover::COVER_OPEN && position != cover::COVER_CLOSED) {
-      ESP_LOGW(TAG, "Position %.0f%% not supported, rounding to %s", position * 100.0f,
-               position < 0.5f ? "closed" : "open");
+      ESP_LOGW(TAG, "Intermediate position not supported");
+      return;
     }
-    if (position < 0.5f) {
+    if (position == cover::COVER_CLOSED) {
       // Close the cover
       parent_->action_close();
       ESP_LOGI(TAG, "Closing the cover");
@@ -75,7 +73,7 @@ void UAPBridgeCover::on_event_triggered() {
     case UAPBridge::hoermann_state_t::hoermann_state_stopped:
     default:
       this->current_operation = cover::COVER_OPERATION_IDLE;
-      this->position = 0.1;
+      this->position = cover::COVER_OPEN; // binary not-closed, not a measured position
       break;
   }
   if (this->previousState_ != this->parent_->get_state() || this->previousOperation_ != this->current_operation) {
