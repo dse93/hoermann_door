@@ -60,6 +60,7 @@ class UAPBridge_esp : public esphome::uapbridge::UAPBridge {
   protected:
     hoermann_state_t state = hoermann_state_unkown;  // unknown until the first valid broadcast has been evaluated
     hoermann_action_t next_action = hoermann_action_none;
+    uint32_t command_queued_ms_ = 0;
     // state variables
     std::string state_string = "unknown";
     // \state variables

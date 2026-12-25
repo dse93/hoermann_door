@@ -9,7 +9,7 @@ static const char *const TAG = "uapbridge_esp";
 void UAPBridge_esp::dump_config() {
   UAPBridge::dump_config();
   ESP_LOGCONFIG(TAG, "  Bus Timeout: %u ms", (unsigned) this->bus_timeout_ms);
-  ESP_LOGCONFIG(TAG, "  Diagnostic V3: motion and light commands BLOCKED; scan delay %u ms", (unsigned) this->scan_reply_delay_ms_);
+  ESP_LOGCONFIG(TAG, "  Diagnostic V5: explicit open/close/stop only; scan delay %u ms", (unsigned) this->scan_reply_delay_ms_);
 }
 
 void UAPBridge_esp::loop() {
@@ -43,6 +43,10 @@ void UAPBridge_esp::check_bus_timeout() {
 }
 
 void UAPBridge_esp::loop_fast() {
+  if (this->next_action != hoermann_action_none && millis() - this->command_queued_ms_ > 500) {
+    this->next_action = hoermann_action_none;
+    ESP_LOGW("hcp_v5", "Command expired");
+  }
   this->receive();
 
   if (millis() - this->last_call < CYCLE_TIME) {
@@ -58,6 +62,9 @@ void UAPBridge_esp::loop_fast() {
     const uint32_t end_us = micros();
     this->send_time = 0;
     if (this->is_failed()) return;
+    if (!is_scan && this->tx_length == 6 && (this->tx_data[3] != 0 || this->tx_data[4] != 0x10)) {
+      ESP_LOGI("hcp_v5", "Command TX completed: 0x%02X%02X (not motor ACK)", this->tx_data[4], this->tx_data[3]);
+    }
     // Log only AFTER transmit; timestamps are software markers, not RS485 edges.
     if (is_scan) {
       ESP_LOGI("hcp_v3", "SCAN delay_cfg=%u ms parse_to_tx_call=%lu us tx_call_to_return=%lu us",
@@ -66,7 +73,7 @@ void UAPBridge_esp::loop_fast() {
                (unsigned long) (end_us - start_us));
     } else if (this->tx_length == 6 && !this->status_poll_logged_) {
       this->status_poll_logged_ = true;
-      ESP_LOGI("hcp_v3", "First CRC-valid STATUS POLL answered with neutral action 0x1000");
+      ESP_LOGI("hcp_v3", "First CRC-valid STATUS POLL answered");
     }
   }
 }
@@ -211,9 +218,14 @@ void UAPBridge_esp::receive() {
         this->tx_data[0] = UAP1_ADDR_MASTER;
         this->tx_data[1] = 0x03 | counter;
         this->tx_data[2] = CMD_SLAVE_STATUS_RESPONSE;
-        // Diagnostic build: neutral wire action regardless of any queued request.
-        this->tx_data[3] = (uint8_t)(hoermann_action_none & 0xFF);
-        this->tx_data[4] = (uint8_t)((hoermann_action_none >> 8) & 0xFF);
+        auto action = this->next_action;
+        if (!this->valid_broadcast || millis() - this->last_broadcast_time > 500 ||
+            millis() - this->command_queued_ms_ > 500 ||
+            (action != hoermann_action_stop && (this->broadcast_status & hoermann_state_error))) {
+          action = hoermann_action_none;
+        }
+        this->tx_data[3] = (uint8_t)(action & 0xFF);
+        this->tx_data[4] = (uint8_t)((action >> 8) & 0xFF);
         this->next_action = hoermann_action_none;
         this->tx_data[5] = calc_crc8(this->tx_data, 5);
         this->tx_length = 6;
@@ -300,21 +312,31 @@ void UAPBridge_esp::transmit() {
  * Helper to set next Command and *not* skip Current Command before end was sent
  */
 void UAPBridge_esp::set_command(bool cond, const hoermann_action_t command) {
-  // Diagnostic build: reject ALL commanded actions, including light and auto-correction.
-  this->next_action = hoermann_action_none;
-  if (cond) {
-    ESP_LOGW("hcp_v3", "Diagnostic V3 blocked command 0x%04X", (unsigned) command);
+  if (!cond) return;
+  if (command != hoermann_action_open && command != hoermann_action_close && command != hoermann_action_stop) return;
+  if (this->auto_correction || this->is_failed() || !this->valid_broadcast ||
+      millis() - this->last_broadcast_time > 500 || this->state == hoermann_state_unkown ||
+      (command != hoermann_action_stop && (this->broadcast_status & hoermann_state_error))) {
+    ESP_LOGW("hcp_v5", "Command rejected: bridge not ready or error");
+    return;
   }
+  if (this->next_action != hoermann_action_none && millis() - this->command_queued_ms_ <= 500 && command != hoermann_action_stop) {
+    ESP_LOGW("hcp_v5", "Command rejected: pending request");
+    return;
+  }
+  this->next_action = command;
+  this->command_queued_ms_ = millis();
+  ESP_LOGI("hcp_v5", "Command queued: 0x%04X", (unsigned) command);
 }
 
 void UAPBridge_esp::action_open() {
   ESP_LOGD(TAG, "Action: open called");
-  this->set_command(this->state != hoermann_state_open, hoermann_action_open);
+  this->set_command((this->state == hoermann_state_closed || this->state == hoermann_state_stopped || this->state == hoermann_state_venting), hoermann_action_open);
 }
 
 void UAPBridge_esp::action_close() {
   ESP_LOGD(TAG, "Action: close called");
-  this->set_command(this->state != hoermann_state_closed, hoermann_action_close);
+  this->set_command((this->state == hoermann_state_open || this->state == hoermann_state_stopped || this->state == hoermann_state_venting), hoermann_action_close);
 }
 
 void UAPBridge_esp::action_stop() {
